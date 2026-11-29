@@ -17,6 +17,14 @@
      newly added one joins the current cycle. rebuildQueues() does the same
      sync for all categories at once.
 
+   Pacing (v2)
+   - Random category mode draws from a "bag": every usable category appears
+     once per cycle in shuffled order, so nobody waits long for a category and
+     the same category never comes up twice in a row across a cycle boundary.
+   - Warm-up: round 1 prefers easy cards, round 2 avoids hard cards, from
+     round 3 on every difficulty can appear. If a category has nothing that
+     fits, the next card of its queue is used (the game never stalls).
+
    Return conventions
    - Actions return { ok: true, ... } or { ok: false, reason, message }.
    - Objects handed out are copies; callers cannot corrupt internal state.
@@ -54,6 +62,8 @@
   let history = [];
   let currentCard = null;
   let lastQuestionId = '';
+  let lastCategoryId = '';
+  let categoryBag = []; // category ids still to come in the current random cycle
   let queues = {}; // categoryId -> { queue: string[], used: string[] }
 
   /* ---------- Dependencies ---------- */
@@ -167,6 +177,33 @@
     return true;
   }
 
+  // Warm-up rule for the current round: returns a test for a difficulty, or
+  // null when every difficulty is allowed.
+  function warmUpTest() {
+    if (round <= 1) return function (d) { return d === '' || d === 'easy'; };
+    if (round === 2) return function (d) { return d !== 'hard'; };
+    return null;
+  }
+
+  // Categories to try for a random draw, best first. Keeps categoryBag in
+  // line with the usable categories and refills it when it is empty.
+  function bagOrder(usableIds) {
+    const active = new Set(usableIds);
+    categoryBag = categoryBag.filter(function (id, i) {
+      return active.has(id) && categoryBag.indexOf(id) === i;
+    });
+    if (!categoryBag.length) {
+      categoryBag = shuffle(usableIds);
+      if (categoryBag.length > 1 && categoryBag[0] === lastCategoryId) {
+        const swapWith = 1 + randomInt(categoryBag.length - 1);
+        const tmp = categoryBag[0];
+        categoryBag[0] = categoryBag[swapWith];
+        categoryBag[swapWith] = tmp;
+      }
+    }
+    return categoryBag.slice();
+  }
+
   // Takes the next question of one category, or null when it has none.
   function takeQuestion(categoryId) {
     const active = bank().getAll(categoryId);
@@ -181,6 +218,11 @@
       let pool = active;
       if (pool.length > 1) {
         pool = pool.filter(function (q) { return q.id !== lastQuestionId; });
+      }
+      const fits = warmUpTest();
+      if (fits) {
+        const warm = pool.filter(function (q) { return fits(q.difficulty || ''); });
+        if (warm.length) pool = warm;
       }
       return pool[randomInt(pool.length)];
     }
@@ -201,7 +243,17 @@
       }
     }
 
-    const id = entry.queue.shift();
+    // Warm-up: first card of the queue that fits this round, else the first card.
+    let at = 0;
+    const fits = warmUpTest();
+    if (fits) {
+      const found = entry.queue.findIndex(function (qid) {
+        const q = byId.get(qid);
+        return q && fits(q.difficulty || '');
+      });
+      if (found !== -1) at = found;
+    }
+    const id = entry.queue.splice(at, 1)[0];
     entry.used.push(id);
     return byId.get(id) || null;
   }
@@ -233,6 +285,8 @@
       round: round,
       cardsDrawn: cardsDrawn,
       lastQuestionId: lastQuestionId,
+      lastCategoryId: lastCategoryId,
+      categoryBag: categoryBag.slice(),
       history: history.map(copyObject),
       currentCard: copyObject(currentCard),
       queues: JSON.parse(JSON.stringify(queues))
@@ -310,6 +364,8 @@
     history = [];
     currentCard = null;
     lastQuestionId = '';
+    lastCategoryId = '';
+    categoryBag = [];
     queues = {};
   }
 
@@ -330,6 +386,8 @@
     round = toInt(snap.round, 1, 1);
     cardsDrawn = Math.max(toInt(snap.cardsDrawn, 0, 0), lastNumber);
     lastQuestionId = isId(snap.lastQuestionId) ? snap.lastQuestionId : '';
+    lastCategoryId = isId(snap.lastCategoryId) ? snap.lastCategoryId : '';
+    categoryBag = Array.isArray(snap.categoryBag) ? snap.categoryBag.filter(isId) : [];
 
     // Turn: prefer the saved player id, then the saved index, then the first player.
     turnIndex = 0;
@@ -529,7 +587,7 @@
     const usable = getUsableCategories();
     const candidates = settings.categoryMode === 'manual'
       ? [settings.manualCategory]
-      : shuffle(usable.map(function (c) { return c.id; }));
+      : bagOrder(usable.map(function (c) { return c.id; }));
 
     let question = null;
     for (let i = 0; i < candidates.length && !question; i += 1) {
@@ -540,6 +598,9 @@
     const player = players[turnIndex];
     cardsDrawn += 1;
     lastQuestionId = question.id;
+    lastCategoryId = question.category;
+    const bagAt = categoryBag.indexOf(question.category);
+    if (bagAt !== -1) categoryBag.splice(bagAt, 1);
     currentCard = {
       number: cardsDrawn,
       id: question.id,
