@@ -17,6 +17,14 @@
      newly added one joins the current cycle. rebuildQueues() does the same
      sync for all categories at once.
 
+   Shuffle (v3)
+   - Randomness comes from crypto.getRandomValues (unbiased), with a
+     Math.random fallback.
+   - Each category's card order is a "spread shuffle": random, but cards of
+     the same difficulty are woven evenly through the cycle, never clumped.
+   - A player is not handed the category they had on their previous turn
+     when another category is still in the bag.
+
    Pacing (v2)
    - Random category mode draws from a "bag": every usable category appears
      once per cycle in shuffled order, so nobody waits long for a category and
@@ -101,8 +109,28 @@
     return typeof value === 'number' && Number.isInteger(value) && value >= min ? value : fallback;
   }
 
+  // Unbiased random integer in [0, count). Uses the browser's crypto source
+  // (rejection sampling, so no modulo bias); falls back to Math.random.
   function randomInt(count) {
+    const c = global.crypto;
+    if (c && typeof c.getRandomValues === 'function' && count > 1 && count <= 0xFFFF) {
+      const buf = new Uint32Array(1);
+      const limit = 0x100000000 - (0x100000000 % count);
+      do { c.getRandomValues(buf); } while (buf[0] >= limit);
+      return buf[0] % count;
+    }
     return Math.floor(Math.random() * count);
+  }
+
+  // Float in [0, 1) from the same source.
+  function randomFloat() {
+    const c = global.crypto;
+    if (c && typeof c.getRandomValues === 'function') {
+      const buf = new Uint32Array(1);
+      c.getRandomValues(buf);
+      return buf[0] / 0x100000000;
+    }
+    return Math.random();
   }
 
   // Fisher-Yates. Returns a new array.
@@ -115,6 +143,37 @@
       out[j] = tmp;
     }
     return out;
+  }
+
+  // Spread shuffle for a category's card ids. Each difficulty group is shuffled
+  // on its own, then the groups are woven together evenly with a random
+  // jitter. Result: still random, but hard (or easy) cards are never clumped
+  // together, so the intensity of a cycle stays even.
+  // diffById: { id: 'easy' | 'medium' | 'hard' | '' }; missing = ''.
+  function smartShuffle(ids, diffById) {
+    if (ids.length < 3 || !diffById) return shuffle(ids);
+    const groups = {};
+    ids.forEach(function (id) {
+      const d = diffById[id] || '';
+      (groups[d] = groups[d] || []).push(id);
+    });
+    if (Object.keys(groups).length < 2) return shuffle(ids);
+
+    const keyed = [];
+    Object.keys(groups).forEach(function (d) {
+      const group = shuffle(groups[d]);
+      group.forEach(function (id, i) {
+        keyed.push({ id: id, key: (i + randomFloat()) / group.length });
+      });
+    });
+    keyed.sort(function (a, b) { return a.key - b.key; });
+    return keyed.map(function (item) { return item.id; });
+  }
+
+  function difficultyMap(questions) {
+    const map = {};
+    questions.forEach(function (q) { map[q.id] = q.difficulty || ''; });
+    return map;
   }
 
   function copySettings(source) {
@@ -140,8 +199,8 @@
   // - ids that are no longer active are dropped (never a stale id)
   // - ids that are new are inserted at a random position of the queue
   // - a missing entry becomes a fresh shuffled queue
-  function syncEntry(entry, activeIds) {
-    if (!entry) return { queue: shuffle(activeIds), used: [] };
+  function syncEntry(entry, activeIds, diffById) {
+    if (!entry) return { queue: smartShuffle(activeIds, diffById), used: [] };
 
     const active = new Set(activeIds);
     const seen = new Set();
@@ -169,9 +228,10 @@
   function rebuildQueues() {
     const next = {};
     bank().getCategories().forEach(function (category) {
-      const ids = bank().getAll(category.id).map(function (q) { return q.id; });
+      const questions = bank().getAll(category.id);
+      const ids = questions.map(function (q) { return q.id; });
       if (!ids.length) return;
-      next[category.id] = syncEntry(queues[category.id], ids);
+      next[category.id] = syncEntry(queues[category.id], ids, difficultyMap(questions));
     });
     queues = next;
     return true;
@@ -185,9 +245,17 @@
     return null;
   }
 
+  // Category the given player drew last time (from the history), or ''.
+  function lastCategoryOf(playerId) {
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      if (history[i].playerId === playerId) return history[i].category;
+    }
+    return '';
+  }
+
   // Categories to try for a random draw, best first. Keeps categoryBag in
   // line with the usable categories and refills it when it is empty.
-  function bagOrder(usableIds) {
+  function bagOrder(usableIds, playerId) {
     const active = new Set(usableIds);
     categoryBag = categoryBag.filter(function (id, i) {
       return active.has(id) && categoryBag.indexOf(id) === i;
@@ -201,7 +269,14 @@
         categoryBag[swapWith] = tmp;
       }
     }
-    return categoryBag.slice();
+    // Player-aware: the category this player had last time goes to the back
+    // of the order, so one person is not handed the same type twice in a row.
+    const order = categoryBag.slice();
+    const own = playerId ? lastCategoryOf(playerId) : '';
+    if (own && order.length > 1 && order[0] === own) {
+      order.push(order.shift());
+    }
+    return order;
   }
 
   // Takes the next question of one category, or null when it has none.
@@ -228,12 +303,13 @@
     }
 
     // No repeats: sync first so the queue can never hold a stale id.
-    const entry = syncEntry(queues[categoryId], ids);
+    const diffById = difficultyMap(active);
+    const entry = syncEntry(queues[categoryId], ids, diffById);
     queues[categoryId] = entry;
 
     if (!entry.queue.length) {
       // Every question was used: start a new cycle.
-      entry.queue = shuffle(ids);
+      entry.queue = smartShuffle(ids, diffById);
       entry.used = [];
       if (entry.queue.length > 1 && entry.queue[0] === lastQuestionId) {
         const swapWith = 1 + randomInt(entry.queue.length - 1);
@@ -587,7 +663,7 @@
     const usable = getUsableCategories();
     const candidates = settings.categoryMode === 'manual'
       ? [settings.manualCategory]
-      : bagOrder(usable.map(function (c) { return c.id; }));
+      : bagOrder(usable.map(function (c) { return c.id; }), players[turnIndex] ? players[turnIndex].id : '');
 
     let question = null;
     for (let i = 0; i < candidates.length && !question; i += 1) {
